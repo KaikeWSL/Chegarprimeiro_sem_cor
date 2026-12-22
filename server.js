@@ -126,7 +126,7 @@ async function readSpreadsheet(kind, rootFiles) {
   if (!filePath) throw new GitHubError(`Nenhuma planilha ${sheets.KINDS[kind].label} foi encontrada no repositório.`, 404);
   const content = await github.readFile(filePath);
   if (!content) throw new GitHubError(`A planilha ${filePath} não foi encontrada no repositório.`, 404);
-  const rows = sheets.parseWorkbookRows(content, filePath);
+  const rows = sheets.parseWorkbookRows(content);
   if (!rows.length) throw new GitHubError(`A planilha ${filePath} está vazia.`, 422);
   // A data do nome do arquivo é a da extração; sem ela, vale o dia em que a planilha foi enviada.
   const changed = sheets.datePrefix(filePath) ? null : await github.lastChange(filePath).catch(() => null);
@@ -183,7 +183,7 @@ app.post('/api/spreadsheets', requireUser, requireApprover, upload.single('file'
 
   let rows;
   try {
-    rows = sheets.parseWorkbookRows(req.file.buffer, req.file.originalname);
+    rows = sheets.parseWorkbookRows(req.file.buffer);
   } catch {
     return res.status(400).json({ error: `Não foi possível abrir a planilha ${label}. Salve de novo pelo Excel e tente outra vez.` });
   }
