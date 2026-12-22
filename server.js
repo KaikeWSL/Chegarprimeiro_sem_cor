@@ -1,1054 +1,224 @@
+require('dotenv').config({ path: require('path').join(__dirname, '.env') });
+
+const path = require('path');
+const compression = require('compression');
 const express = require('express');
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-const XLSX = require('xlsx');
-const { Octokit } = require('@octokit/rest');
-require('dotenv').config();
+const { createAccess, AccessError, isClaroEmail } = require('./lib/access');
+const { createGitHub, GitHubError } = require('./lib/github');
+const { createSharePoint } = require('./lib/sharepoint');
+const sheets = require('./lib/spreadsheets');
+
+const DATA_TTL_MS = Math.max(30, Number(process.env.CACHE_TTL_SECONDS) || 300) * 1000;
+const MAX_UPLOAD_MB = 40;
+
+const github = createGitHub();
+const sharepoint = createSharePoint();
+const access = createAccess({ github, directory: path.join(__dirname, 'config') });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024, files: 1 } });
 
 const app = express();
-const uploadDir = path.join(__dirname, 'uploads');
-const configDir = path.join(__dirname, 'config');
-if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
-if (!fs.existsSync(configDir)) fs.mkdirSync(configDir, { recursive: true });
-const upload = multer({ dest: uploadDir });
-const accessControlFile = path.join(configDir, 'access-control.json');
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
-const DEFAULT_ACCESS_CONTROL = {
-  enabled: true,
-  users: [
-    {
-      name: 'Administrador',
-      email: 'admin@empresa.com',
-      password: 'admin123',
-      authorized: true,
-      canApprove: true,
-      notes: 'Usuário com permissão para liberar acesso de outras pessoas.'
-    },
-    {
-      name: 'Usuário autorizado',
-      email: 'usuario@empresa.com',
-      password: 'usuario123',
-      authorized: true,
-      canApprove: false,
-      notes: 'Usuário com permissão para atualizar o SGD.'
-    }
-  ]
-};
-
-function normalizeAccessKey(value) {
-  return String(value || '').trim().toLowerCase();
-}
-
-function isClaroEmail(email) {
-  const normalized = String(email || '').trim().toLowerCase();
-  return Boolean(normalized) && normalized.endsWith('@claro.com.br');
-}
-
-function readJsonFile(filePath, fallbackValue) {
-  try {
-    if (!fs.existsSync(filePath)) {
-      fs.writeFileSync(filePath, JSON.stringify(fallbackValue, null, 2));
-      return fallbackValue;
-    }
-    const raw = fs.readFileSync(filePath, 'utf8');
-    if (!raw || !raw.trim()) {
-      fs.writeFileSync(filePath, JSON.stringify(fallbackValue, null, 2));
-      return fallbackValue;
-    }
-    return JSON.parse(raw);
-  } catch (error) {
-    console.warn('[AccessControl] Falha ao ler arquivo de configuração, usando fallback local.', filePath);
-    return fallbackValue;
-  }
-}
-
-function getAccessControlConfig() {
-  const envUsers = process.env.UPDATE_ACCESS_USERS || process.env.ACCESS_CONTROL_USERS || '';
-  const fallback = readJsonFile(accessControlFile, DEFAULT_ACCESS_CONTROL);
-
-  if (!envUsers) {
-    return fallback;
-  }
-
-  try {
-    const parsed = JSON.parse(envUsers);
-    return {
-      enabled: true,
-      users: Array.isArray(parsed) ? parsed : fallback.users
-    };
-  } catch (error) {
-    return fallback;
-  }
-}
-
-async function saveAccessControlConfig(config) {
-  const safeConfig = config && typeof config === 'object' ? config : DEFAULT_ACCESS_CONTROL;
-  const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-  const githubPath = 'config/access-control.json';
-
-  if (GITHUB_TOKEN && GITHUB_OWNER && GITHUB_REPO) {
-    try {
-      const octokit = new Octokit({ auth: GITHUB_TOKEN });
-      const currentFile = await octokit.repos.getContent({ owner: GITHUB_OWNER, repo: GITHUB_REPO, path: githubPath }).catch((error) => {
-        if (error?.status === 404) {
-          return null;
-        }
-        throw error;
-      });
-
-      const encodedContent = Buffer.from(JSON.stringify(safeConfig, null, 2), 'utf8').toString('base64');
-      await octokit.repos.createOrUpdateFileContents({
-        owner: GITHUB_OWNER,
-        repo: GITHUB_REPO,
-        path: githubPath,
-        message: `Atualizar configuração de acesso (${safeConfig?.enabled ? 'ativa' : 'inativa'})`,
-        content: encodedContent,
-        sha: currentFile?.data?.sha || undefined
-      });
-
-      console.log('[AccessControl] config salva no GitHub', {
-        file: githubPath,
-        users: safeConfig?.users?.length || 0,
-        enabled: safeConfig?.enabled
-      });
-    } catch (error) {
-      console.error('[AccessControl] falha ao salvar config no GitHub', error?.message || error);
-    }
-  }
-
-  fs.mkdirSync(path.dirname(accessControlFile), { recursive: true });
-  fs.writeFileSync(accessControlFile, JSON.stringify(safeConfig, null, 2));
-  console.log('[AccessControl] config salva no storage local', { file: accessControlFile, users: safeConfig?.users?.length || 0 });
-
-  return safeConfig;
-}
-
-async function getPendingAccessRequests() {
-  const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-  const githubPath = 'config/access-requests.json';
-
-  if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) {
-    throw new Error('GITHUB_TOKEN, GITHUB_OWNER e GITHUB_REPO precisam estar configurados para persistir solicitações de acesso.');
-  }
-
-  try {
-    const octokit = new Octokit({ auth: GITHUB_TOKEN });
-    const response = await octokit.repos.getContent({ owner: GITHUB_OWNER, repo: GITHUB_REPO, path: githubPath });
-    const payload = response?.data;
-
-    if (Array.isArray(payload)) {
-      return [];
-    }
-
-    const raw = Buffer.from(String(payload?.content || ''), 'base64').toString('utf8');
-    const parsed = raw && raw.trim() ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (error) {
-    if (error?.status === 404) {
-      return [];
-    }
-    console.error('[AccessControl] erro ao ler fetch de solicitações no GitHub', error?.message || error);
-    return [];
-  }
-}
-
-async function savePendingAccessRequests(requests) {
-  const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-  const githubPath = 'config/access-requests.json';
-
-  if (!GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) {
-    throw new Error('GITHUB_TOKEN, GITHUB_OWNER e GITHUB_REPO precisam estar configurados para persistir solicitações de acesso.');
-  }
-
-  const safeRequests = Array.isArray(requests) ? requests : [];
-  const octokit = new Octokit({ auth: GITHUB_TOKEN });
-  const currentFile = await octokit.repos.getContent({ owner: GITHUB_OWNER, repo: GITHUB_REPO, path: githubPath }).catch((error) => {
-    if (error?.status === 404) {
-      return null;
-    }
-    throw error;
-  });
-
-  const encodedContent = Buffer.from(JSON.stringify(safeRequests, null, 2), 'utf8').toString('base64');
-
-  await octokit.repos.createOrUpdateFileContents({
-    owner: GITHUB_OWNER,
-    repo: GITHUB_REPO,
-    path: githubPath,
-    message: `Atualizar solicitações de acesso (${safeRequests.length} pendentes)`,
-    content: encodedContent,
-    sha: currentFile?.data?.sha || undefined
-  });
-
-  console.log('[AccessControl] salvar pedidos pendentes no GitHub', {
-    file: githubPath,
-    total: safeRequests.length,
-    preview: safeRequests.slice(0, 2)
-  });
-
-  return safeRequests;
-}
-
-function getUserByCredentials(email, password = '') {
-  const config = getAccessControlConfig();
-  const normalizedEmail = normalizeAccessKey(email);
-  const normalizedPassword = String(password || '').trim();
-
-  return (config?.users || []).find((user) => {
-    const matchesEmail = normalizeAccessKey(user.email) === normalizedEmail;
-    const matchesPassword = user.password === undefined || user.password === null || user.password === '' || String(user.password) === normalizedPassword;
-    return matchesEmail && matchesPassword;
-  }) || null;
-}
-
-function getAccessControlState(email, password = '') {
-  const config = getAccessControlConfig();
-  const normalizedEmail = normalizeAccessKey(email);
-  const userMatch = (config?.users || []).find((user) => normalizeAccessKey(user.email) === normalizedEmail);
-  const userByCredentials = userMatch && String(password || '').trim() !== '' && String(userMatch.password || '') === String(password || '')
-    ? userMatch
-    : null;
-
-  const finalMatch = userByCredentials || userMatch || null;
-  const state = {
-    enabled: Boolean(config?.enabled !== false),
-    isAuthorized: Boolean(finalMatch && finalMatch.authorized),
-    canApprove: Boolean(finalMatch && finalMatch.canApprove),
-    user: finalMatch || null,
-    users: config?.users || []
-  };
-
-  console.log('[AccessControl] Verificando acesso', {
-    email: String(email || ''),
-    normalizedEmail,
-    matchedUser: finalMatch ? { name: finalMatch.name, email: finalMatch.email, authorized: finalMatch.authorized, canApprove: finalMatch.canApprove } : null,
-    state
-  });
-
-  return state;
-}
-
-function isAccessRequestAllowed(req) {
-  const email = req.headers['x-user-email'] || req.body?.email || req.query?.email || '';
-  const password = req.headers['x-user-password'] || req.body?.password || req.query?.password || '';
-
-  const state = getAccessControlState(email, password);
-  return {
-    ...state,
-    email: String(email || ''),
-    password: String(password || '')
-  };
-}
-
-const allowedOrigins = [
-  'https://dashboardinventariogpon.netlify.app',
-  'http://localhost:3000',
-  'http://localhost:8080',
-  'http://localhost:5173',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:5173'
-];
+const allowedOrigins = new Set((process.env.ALLOWED_ORIGINS
+  || 'https://dashboardinventariogpon.netlify.app,http://localhost:3000,http://localhost:5173,http://localhost:5500,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:5173,http://127.0.0.1:5500')
+  .split(',').map((origin) => origin.trim().replace(/\/$/, '')).filter(Boolean));
 
 app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin && allowedOrigins.includes(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
+  const { origin } = req.headers;
+  res.vary('Origin');
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN', 'Referrer-Policy': 'no-referrer' });
+  if (origin && allowedOrigins.has(origin)) {
+    res.set({
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Max-Age': '600'
+    });
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-user-email, x-user-password, x-user-name');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(204);
-  }
-
-  next();
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  if (req.path.startsWith('/api')) res.set('Cache-Control', 'no-store');
+  return next();
 });
 
-app.use(express.json());
+app.use(compression());
+app.use(express.json({ limit: '50kb' }));
 app.use(express.static(path.join(__dirname, '..', 'frontend', 'public')));
 
-function normalizeSharePointListName(value) {
-  const normalized = String(value || '').trim();
-  return normalized || 'Inventario_Gpon';
-}
+const asyncRoute = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+const field = (req, name, max = 200) => (typeof req.body?.[name] === 'string' ? req.body[name].trim().slice(0, max) : '');
 
-function getSharePointConfig() {
-  const primaryListName = normalizeSharePointListName(process.env.SHAREPOINT_LIST_NAME || 'ResumoDashInventario');
-  const secondaryListName = normalizeSharePointListName(
-    process.env.SHAREPOINT_SECONDARY_LIST_NAME ||
-    process.env.SHAREPOINT_FALLBACK_LIST_NAME ||
-    process.env.SHAREPOINT_LIST_NAME_2 ||
-    'Inventario_Gpon'
-  );
+/* ---------- Acesso ---------- */
 
-  return {
-    tenantId: process.env.TENANT_ID,
-    clientId: process.env.CLIENT_ID,
-    clientSecret: process.env.CLIENT_SECRET,
-    siteUrl: process.env.SHAREPOINT_SITE_URL,
-    listName: primaryListName,
-    secondaryListName,
-    listFields: process.env.SHAREPOINT_LIST_FIELDS || ''
+const attempts = new Map();
+const ATTEMPT_WINDOW_MS = 15 * 60000;
+setInterval(() => {
+  for (const [key, entry] of attempts) if (Date.now() - entry.startedAt > ATTEMPT_WINDOW_MS) attempts.delete(key);
+}, ATTEMPT_WINDOW_MS).unref();
+
+// Freia tentativa e erro de senha sem bloquear a rede inteira da empresa, que sai pelo mesmo IP.
+function limitAttempts(req, res, next) {
+  const count = (key) => {
+    let entry = attempts.get(key);
+    if (!entry || Date.now() - entry.startedAt > ATTEMPT_WINDOW_MS) attempts.set(key, (entry = { startedAt: Date.now(), total: 0 }));
+    entry.total += 1;
+    return entry.total;
   };
+  if (count(`${req.ip}|${field(req, 'email').toLowerCase()}`) > 10 || count(req.ip) > 200) {
+    return res.status(429).json({ error: 'Muitas tentativas. Aguarde 15 minutos e tente de novo.' });
+  }
+  return next();
 }
 
-async function getGraphToken() {
-  const { tenantId, clientId, clientSecret } = getSharePointConfig();
-  if (!tenantId || !clientId || !clientSecret) {
-    throw new Error('TENANT_ID, CLIENT_ID e CLIENT_SECRET não configurados no Render.');
-  }
+const requireUser = asyncRoute(async (req, res, next) => {
+  req.user = await access.readSession(req.get('authorization')?.replace(/^Bearer\s+/i, ''));
+  if (!req.user) return res.status(401).json({ error: 'Sua sessão terminou. Entre de novo.' });
+  return next();
+});
 
-  const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
-  const params = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    scope: 'https://graph.microsoft.com/.default',
-    grant_type: 'client_credentials'
-  });
-
-  const response = await fetch(tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: params.toString()
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data?.error_description || 'Falha ao obter token do Microsoft Graph.');
-  }
-
-  return data.access_token;
+function requireApprover(req, res, next) {
+  if (req.user.canApprove) return next();
+  return res.status(403).json({ error: 'Seu usuário não tem permissão para fazer isso.' });
 }
 
-async function fetchSharePointListRows(listNameOverride) {
-  const { siteUrl, listName: primaryListName, secondaryListName } = getSharePointConfig();
-  const listName = normalizeSharePointListName(listNameOverride || primaryListName || secondaryListName || 'Inventario_Gpon');
-  if (!siteUrl || !listName) {
-    throw new Error('SHAREPOINT_SITE_URL e SHAREPOINT_LIST_NAME não configurados no Render.');
-  }
-
-  const site = new URL(siteUrl);
-  const sitePath = site.pathname.replace(/\/$/, '');
-  const token = await getGraphToken();
-  const pageLimit = 1000;
-  let nextUrl = `https://graph.microsoft.com/v1.0/sites/${site.hostname}:${sitePath}:/lists/${encodeURIComponent(listName)}/items?$expand=fields&$top=${pageLimit}`;
-  const rows = [];
-  let page = 0;
-
-  console.log('[SharePoint] Consultando lista', {
-    siteUrl,
-    listName,
-    pageLimit,
-    initialUrl: nextUrl
-  });
-
-  while (nextUrl) {
-    page += 1;
-    const response = await fetch(nextUrl, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json'
-      }
-    });
-
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data?.error?.message || 'Erro ao consultar lista do SharePoint.');
-    }
-
-    const currentPageRows = Array.isArray(data.value) ? data.value.map((item) => item.fields || {}) : [];
-    rows.push(...currentPageRows);
-
-    console.log('[SharePoint PAGINATION]', {
-      listName,
-      page,
-      pageLimit,
-      fetchedThisPage: currentPageRows.length,
-      accumulatedRows: rows.length,
-      hasNextLink: Boolean(data?.['@odata.nextLink']),
-      nextLink: data?.['@odata.nextLink'] || null
-    });
-
-    nextUrl = data?.['@odata.nextLink'] || null;
-
-    if (page >= 50) {
-      console.warn('[SharePoint PAGINATION] Limite máximo de paginação atingido para evitar loop infinito.', { listName, page, accumulatedRows: rows.length });
-      break;
-    }
-  }
-
-  if (rows.length) {
-    const sampleKeys = Object.keys(rows[0]);
-    console.log('[SharePoint] Lista retornada com sucesso', {
-      listName,
-      count: rows.length,
-      sampleKeys,
-      firstRow: rows[0]
-    });
-    console.log('[SharePoint TOTAL BEFORE FILTER]', {
-      listName,
-      totalReceivedBeforeFilter: rows.length,
-      pageCount: page,
-      sampleKeys
-    });
-  } else {
-    console.warn('[SharePoint] Lista retornou zero registros', { listName, siteUrl });
-    console.log('[SharePoint TOTAL BEFORE FILTER]', {
-      listName,
-      totalReceivedBeforeFilter: 0,
-      pageCount: page,
-      sampleKeys: []
-    });
-  }
-
-  return rows;
+function validateCredentials(req, res, next) {
+  if (!isClaroEmail(field(req, 'email'))) return res.status(400).json({ error: 'Use um e-mail @claro.com.br.' });
+  if (!field(req, 'password')) return res.status(400).json({ error: 'Informe a senha.' });
+  return next();
 }
 
-async function fetchSharePointLists() {
-  const { primaryListName, secondaryListName } = getSharePointConfig();
-  const primaryRows = await fetchSharePointListRows(primaryListName);
-  const secondaryRows = secondaryListName ? await fetchSharePointListRows(secondaryListName) : [];
+app.get('/api/health', (req, res) => res.json({ ok: true }));
 
-  return {
-    primary: primaryRows,
-    secondary: secondaryRows,
-    primaryListName,
-    secondaryListName
-  };
+app.post('/api/access/login', limitAttempts, validateCredentials, asyncRoute(async (req, res) => {
+  const session = await access.login(field(req, 'email'), field(req, 'password'), req.body.rememberMe === true);
+  attempts.delete(`${req.ip}|${field(req, 'email').toLowerCase()}`);
+  res.json(session);
+}));
+
+app.post('/api/access/request', limitAttempts, validateCredentials, asyncRoute(async (req, res) => {
+  const name = field(req, 'name', 120);
+  if (!name) return res.status(400).json({ error: 'Informe seu nome completo.' });
+  if (field(req, 'password').length < 8) return res.status(400).json({ error: 'A senha precisa ter pelo menos 8 caracteres.' });
+  await access.requestAccess({ name, email: field(req, 'email'), password: field(req, 'password') });
+  return res.status(201).json({ ok: true });
+}));
+
+app.get('/api/access/me', requireUser, (req, res) => res.json({ user: access.publicUser(req.user) }));
+
+app.get('/api/access/requests', requireUser, requireApprover, asyncRoute(async (req, res) => {
+  res.json({ requests: await access.listPending() });
+}));
+
+app.post('/api/access/requests/:id', requireUser, requireApprover, asyncRoute(async (req, res) => {
+  if (typeof req.body?.approved !== 'boolean') return res.status(400).json({ error: 'Informe se a solicitação foi aprovada ou recusada.' });
+  const request = await access.resolveRequest(req.params.id, { approved: req.body.approved, canApprove: req.body.canApprove === true, actor: req.user });
+  return res.json({ ok: true, request });
+}));
+
+/* ---------- Dados ---------- */
+
+let dataCache = null;
+let dataPromise = null;
+
+async function readSpreadsheet(kind, rootFiles) {
+  const filePath = sheets.configuredPath(kind) || sheets.pickLatest(kind, await rootFiles());
+  if (!filePath) throw new GitHubError(`Nenhuma planilha ${sheets.KINDS[kind].label} foi encontrada no repositório.`, 404);
+  const content = await github.readFile(filePath);
+  if (!content) throw new GitHubError(`A planilha ${filePath} não foi encontrada no repositório.`, 404);
+  const rows = sheets.parseWorkbookRows(content, filePath);
+  if (!rows.length) throw new GitHubError(`A planilha ${filePath} está vazia.`, 422);
+  // A data do nome do arquivo é a da extração; sem ela, vale o dia em que a planilha foi enviada.
+  const changed = sheets.datePrefix(filePath) ? null : await github.lastChange(filePath).catch(() => null);
+  return { path: filePath, rows, date: sheets.datePrefix(filePath) || (changed && sheets.brazilDay(changed)) };
 }
 
-function parseWorkbookRows(buffer, fileName) {
-  if (!buffer) return [];
-
-  const workbook = XLSX.read(buffer, { type: 'array' });
-  const firstSheetName = workbook.SheetNames[0];
-  if (!firstSheetName) return [];
-
-  const firstSheet = workbook.Sheets[firstSheetName];
-  const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: '', raw: false });
-  return Array.isArray(rows) ? rows : [];
-}
-
-function readGitHubFileBuffer(response, fallbackBuffer = null) {
-  const payload = response?.data || response;
-  if (!payload || typeof payload !== 'object') {
-    return fallbackBuffer ? Buffer.from(fallbackBuffer) : null;
-  }
-
-  if (Buffer.isBuffer(payload)) {
-    return payload;
-  }
-
-  if (payload.content && typeof payload.content === 'string') {
-    const normalized = payload.content.replace(/\s+/g, '');
-    return normalized ? Buffer.from(normalized, 'base64') : null;
-  }
-
-  if (payload.data && typeof payload.data !== 'string') {
-    return readGitHubFileBuffer(payload.data, fallbackBuffer);
-  }
-
-  if (fallbackBuffer) {
-    return Buffer.from(fallbackBuffer);
-  }
-
-  return null;
-}
-
-async function fetchGitHubFileRows(filePath) {
-  const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-  if (!filePath || !GITHUB_TOKEN || !GITHUB_OWNER || !GITHUB_REPO) {
-    return [];
-  }
-
-  const octokit = new Octokit({ auth: GITHUB_TOKEN });
-  const response = await octokit.repos.getContent({ owner: GITHUB_OWNER, repo: GITHUB_REPO, path: filePath });
-  const data = response?.data;
-
-  if (Array.isArray(data)) {
-    return [];
-  }
-
-  const directBuffer = readGitHubFileBuffer(data);
-  if (directBuffer) {
-    console.log('[GitHub Excel] Lendo arquivo diretamente do conteúdo do GitHub em memória.', { filePath });
-    return parseWorkbookRows(directBuffer, filePath);
-  }
-
-  if (data?.download_url) {
-    try {
-      console.log('[GitHub Excel] Usando fallback de download_url porque o conteúdo direto não estava disponível.', { filePath, downloadUrl: data.download_url });
-      const rawResponse = await fetch(data.download_url, {
-        headers: {
-          Authorization: `Bearer ${GITHUB_TOKEN}`,
-          Accept: 'application/octet-stream'
-        }
-      });
-
-      if (!rawResponse.ok) {
-        throw new Error(`GitHub raw download falhou: ${rawResponse.status}`);
-      }
-
-      const arrayBuffer = await rawResponse.arrayBuffer();
-      return parseWorkbookRows(Buffer.from(arrayBuffer), filePath);
-    } catch (error) {
-      console.error('[GitHub Excel] Falha ao abrir o arquivo via fallback de download', error.message);
+async function loadData() {
+  let files = null;
+  const rootFiles = () => (files ||= github.listRootFiles());
+  const warnings = [];
+  const [primary, secondary, irArea, inventario] = await Promise.all([
+    sharepoint.readList(sharepoint.primaryList),
+    sharepoint.readList(sharepoint.secondaryList).catch((error) => {
+      warnings.push(`A lista ${sharepoint.secondaryList} não carregou, então o indicador Node está zerado: ${error.message}`);
       return [];
-    }
-  }
-
-  return [];
-}
-
-function getGithubRepoContext(req) {
-  const { GITHUB_OWNER, GITHUB_REPO } = process.env;
+    }),
+    readSpreadsheet('irArea', rootFiles),
+    readSpreadsheet('inventario', rootFiles)
+  ]);
   return {
-    owner: GITHUB_OWNER || req?.body?.owner || req?.query?.owner,
-    repo: GITHUB_REPO || req?.body?.repo || req?.query?.repo
+    loadedAt: Date.now(),
+    payload: {
+      rows: { sharepoint: primary, sharepointSecondary: secondary, irArea: irArea.rows, inventario: inventario.rows },
+      files: { irArea: irArea.path, inventario: inventario.path },
+      extractionDates: { irArea: irArea.date, inventario: inventario.date },
+      updatedAt: new Date().toISOString(),
+      warnings
+    }
   };
 }
 
-function normalizeGithubPath(value) {
-  return String(value || '').trim().replace(/^\/+/, '');
+async function getData(force) {
+  if (!force && dataCache && Date.now() - dataCache.loadedAt < DATA_TTL_MS) return dataCache.payload;
+  // Várias pessoas abrindo ao mesmo tempo compartilham a mesma leitura.
+  if (!dataPromise) {
+    dataPromise = loadData()
+      .then((result) => (dataCache = result))
+      .finally(() => { dataPromise = null; });
+  }
+  return (await dataPromise).payload;
 }
 
-function extractDatePrefix(fileName) {
-  const match = String(fileName || '').match(/^(\d{8})/);
-  return match ? Number(match[1]) : 0;
-}
+app.get('/api/dashboard-data', requireUser, asyncRoute(async (req, res) => {
+  res.json(await getData(req.query.refresh === '1'));
+}));
 
-async function getLatestGithubFileDate(octokit, owner, repo, filePath) {
-  if (!octokit || !owner || !repo || !filePath) return null;
+app.post('/api/spreadsheets', requireUser, requireApprover, upload.single('file'), asyncRoute(async (req, res) => {
+  const kind = req.body?.kind;
+  if (!Object.hasOwn(sheets.KINDS, kind)) return res.status(400).json({ error: 'Tipo de planilha desconhecido.' });
+  const { label } = sheets.KINDS[kind];
+  if (!req.file || !/\.(xlsx|xls|csv)$/i.test(req.file.originalname)) {
+    return res.status(400).json({ error: `Escolha um arquivo .xlsx, .xls ou .csv para ${label}.` });
+  }
 
+  let rows;
   try {
-    const response = await octokit.repos.listCommits({
-      owner,
-      repo,
-      path: normalizeGithubPath(filePath),
-      per_page: 1,
-    });
-
-    const latestCommit = Array.isArray(response?.data) ? response.data[0] : null;
-    const commitDate = latestCommit?.commit?.author?.date || latestCommit?.commit?.committer?.date;
-    if (commitDate) {
-      const parsed = new Date(commitDate);
-      if (!Number.isNaN(parsed.getTime())) {
-        return parsed;
-      }
-    }
-  } catch (error) {
-    console.warn('[GitHub Excel] Falha ao buscar data real do commit do arquivo.', {
-      filePath,
-      message: error?.message || 'unknown'
-    });
+    rows = sheets.parseWorkbookRows(req.file.buffer, req.file.originalname);
+  } catch {
+    return res.status(400).json({ error: `Não foi possível abrir a planilha ${label}. Salve de novo pelo Excel e tente outra vez.` });
   }
+  if (!rows.length) return res.status(400).json({ error: `A planilha ${label} não tem linhas de dados na primeira aba.` });
+  const missing = sheets.missingColumns(kind, rows);
+  if (missing.length) return res.status(400).json({ error: `O arquivo escolhido para ${label} não tem a coluna ${missing.join(' nem ')}. Confira se os arquivos não estão trocados.` });
 
-  return null;
-}
+  const target = sheets.uploadPath(kind, req.file.originalname);
+  await github.writeFile(target, req.file.buffer, `Atualizar ${label}`);
+  dataCache = null;
+  console.log(JSON.stringify({ event: 'spreadsheet_updated', path: target, rows: rows.length, user: req.user.email }));
+  return res.status(201).json({ ok: true, path: target, rows: rows.length });
+}));
 
-async function getLatestExcelDateFromPaths(paths = [], octokit = null, owner = null, repo = null) {
-  const dates = [];
+app.get('/api/test-github', requireUser, requireApprover, asyncRoute(async (req, res) => {
+  const repository = await github.describe();
+  res.json({ ok: true, owner: github.owner, repo: github.repo, private: Boolean(repository.private), defaultBranch: repository.default_branch });
+}));
 
-  for (const value of paths || []) {
-    const normalizedPath = String(value || '').trim();
-    if (!normalizedPath) continue;
+app.use('/api', (req, res) => res.status(404).json({ error: 'Endereço não encontrado.' }));
 
-    const fileName = normalizedPath.split('/').pop();
-    const filePrefixDate = extractDatePrefix(fileName);
-    if (Number.isFinite(filePrefixDate) && filePrefixDate > 0) {
-      const isoDate = String(filePrefixDate);
-      const year = Number(isoDate.slice(0, 4));
-      const month = Number(isoDate.slice(4, 6)) - 1;
-      const day = Number(isoDate.slice(6, 8));
-      dates.push(new Date(year, month, day));
-    }
-
-    const githubDate = await getLatestGithubFileDate(octokit, owner, repo, normalizedPath);
-    if (githubDate) {
-      dates.push(githubDate);
-    }
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error instanceof AccessError) return res.status(error.status).json({ error: error.message });
+  if (error instanceof multer.MulterError) {
+    return res.status(400).json({ error: error.code === 'LIMIT_FILE_SIZE' ? `O arquivo passa de ${MAX_UPLOAD_MB} MB.` : 'O envio do arquivo falhou.' });
   }
-
-  if (!dates.length) return null;
-
-  return dates.reduce((latest, current) => {
-    if (!latest || current > latest) return current;
-    return latest;
-  }, null);
-}
-
-function logGithubExcelStatus(stage, details = {}) {
-  const sanitized = Object.entries(details)
-    .map(([key, value]) => `${key}=${String(value ?? 'undefined')}`)
-    .join(' | ');
-
-  console.log(`[GitHub Excel] ${stage}${sanitized ? ` | ${sanitized}` : ''}`);
-}
-
-async function resolveGithubExcelPaths(octokit, owner, repo) {
-  const configuredIrPath = normalizeGithubPath(process.env.GITHUB_PATH_IR || process.env.GITHUB_PATH || '');
-  const configuredInventarioPath = normalizeGithubPath(process.env.GITHUB_PATH_INVENTARIO || process.env.GITHUB_PATH || '');
-
-  logGithubExcelStatus('Iniciando busca dos arquivos Excel na raiz do repositório', {
-    owner,
-    repo,
-    configuredIrPath: configuredIrPath || 'não informado',
-    configuredInventarioPath: configuredInventarioPath || 'não informado'
-  });
-
-  if (configuredIrPath && configuredInventarioPath) {
-    logGithubExcelStatus('Usando caminhos configurados no ambiente', {
-      irPath: configuredIrPath,
-      inventarioPath: configuredInventarioPath
-    });
-    return { irPath: configuredIrPath, inventarioPath: configuredInventarioPath };
-  }
-
-  const rootContent = await octokit.repos.getContent({ owner, repo, path: '' });
-  const files = Array.isArray(rootContent.data) ? rootContent.data : [];
-  const excelFiles = files
-    .filter((item) => item.type === 'file' && /\.(xlsx|xls|csv)$/i.test(item.name || ''))
-    .map((item) => item.name);
-
-  logGithubExcelStatus('Verificação da raiz do repositório concluída', {
-    arquivosExcelEncontrados: excelFiles.length,
-    lista: excelFiles.join(', ') || 'nenhum arquivo excel encontrado'
-  });
-
-  const irFiles = excelFiles.filter((name) => /IR_AREA/i.test(name));
-  const inventarioFiles = excelFiles.filter((name) => /INVENTARIO/i.test(name));
-
-  const pickLatest = (list) => {
-    if (!list.length) return '';
-    return [...list].sort((a, b) => {
-      const dateA = extractDatePrefix(a);
-      const dateB = extractDatePrefix(b);
-      return dateB - dateA || b.localeCompare(a);
-    })[0];
-  };
-
-  const irPath = configuredIrPath || pickLatest(irFiles) || '';
-  const inventarioPath = configuredInventarioPath || pickLatest(inventarioFiles) || '';
-
-  if (!irPath || !inventarioPath) {
-    logGithubExcelStatus('Arquivo Excel não encontrado na raiz do repositório', {
-      irFound: Boolean(irPath),
-      inventarioFound: Boolean(inventarioPath),
-      irCandidates: irFiles.join(', ') || 'nenhum',
-      inventarioCandidates: inventarioFiles.join(', ') || 'nenhum'
-    });
-  } else {
-    logGithubExcelStatus('Arquivo Excel encontrado com sucesso', {
-      irPath,
-      inventarioPath
-    });
-  }
-
-  return { irPath, inventarioPath };
-}
-
-function buildGithubAccessErrorMessage(error, owner, repo) {
-  const message = error?.message || '';
-
-  if (/Resource not accessible by personal access token|SAML|Not Found|Bad credentials|Requires authentication/i.test(message)) {
-    const repoTarget = owner && repo ? `${owner}/${repo}` : 'o repositório configurado';
-    return `Token do GitHub sem permissão para ${repoTarget}. Verifique se o PAT tem permissão de Contents: Read and write e se o SSO foi habilitado para esse repositório/organização.`;
-  }
-
-  return error?.message || 'Erro ao atualizar o arquivo no GitHub.';
-}
-
-app.get('/api/sharepoint-list', async (req, res) => {
-  try {
-    const { primaryListName, secondaryListName, primary, secondary } = await fetchSharePointLists();
-    res.json({
-      ok: true,
-      primaryListName,
-      secondaryListName,
-      count: primary.length,
-      rows: primary,
-      secondaryRows: secondary,
-      primaryRows: primary,
-      secondaryCount: secondary.length
-    });
-  } catch (error) {
-    console.error('sharepoint-list-error', error.message);
-    res.status(500).json({ error: error.message });
-  }
+  if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'O conteúdo enviado não é um JSON válido.' });
+  console.error(JSON.stringify({ event: 'request_error', path: req.path, message: error.message }));
+  return res.status(502).json({ error: error.message || 'O servidor não conseguiu concluir o pedido.' });
 });
-
-app.get('/api/latest-dashboard-data', async (req, res) => {
-  try {
-    const { GITHUB_TOKEN } = process.env;
-    if (!GITHUB_TOKEN) {
-      return res.status(500).json({ error: 'GITHUB_TOKEN not set' });
-    }
-
-    const { owner, repo } = getGithubRepoContext(req);
-    if (!owner || !repo) {
-      return res.status(500).json({ error: 'GITHUB_OWNER e GITHUB_REPO não configurados no Render.' });
-    }
-
-    const octokit = new Octokit({ auth: GITHUB_TOKEN });
-    console.log(`[GitHub] Conectado ao repositório ${owner}/${repo} e iniciando leitura dos arquivos Excel.`);
-
-    const resolvedPaths = await resolveGithubExcelPaths(octokit, owner, repo);
-    const irPath = normalizeGithubPath(resolvedPaths.irPath || process.env.GITHUB_PATH_IR || process.env.GITHUB_PATH || '');
-    const inventarioPath = normalizeGithubPath(resolvedPaths.inventarioPath || process.env.GITHUB_PATH_INVENTARIO || process.env.GITHUB_PATH || '');
-
-    if (!irPath || !inventarioPath) {
-      console.warn('[GitHub] Nenhum arquivo Excel IR_AREA ou INVENTARIO_IR foi encontrado na raiz do repositório.');
-      return res.status(500).json({ error: 'Nenhum arquivo Excel IR_AREA ou INVENTARIO_IR encontrado na raiz do repositório do GitHub.' });
-    }
-
-    console.log(`[GitHub] Arquivos Excel confirmados: IR_AREA=${irPath} | INVENTARIO=${inventarioPath}`);
-
-    const [{ primary: sharepointRows, secondary: secondarySharepointRows, primaryListName, secondaryListName }, irAreaRows, inventarioRows] = await Promise.all([
-      fetchSharePointLists(),
-      fetchGitHubFileRows(irPath),
-      fetchGitHubFileRows(inventarioPath)
-    ]);
-
-    const sharepointConfig = getSharePointConfig();
-    const extractionDate = await getLatestExcelDateFromPaths([irPath, inventarioPath], octokit, owner, repo);
-
-    res.json({
-      ok: true,
-      rows: {
-        sharepoint: sharepointRows,
-        sharepointSecondary: secondarySharepointRows,
-        irArea: irAreaRows,
-        inventario: inventarioRows,
-      },
-      config: {
-        irPath,
-        inventarioPath,
-        sharepoint: {
-          siteUrl: sharepointConfig.siteUrl,
-          listName: primaryListName,
-          secondaryListName: secondaryListName || null
-        }
-      },
-      extractionDate: extractionDate ? extractionDate.toISOString() : null
-    });
-  } catch (error) {
-    console.error('latest-dashboard-data-error', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/update-access/status', (req, res) => {
-  try {
-    const state = isAccessRequestAllowed(req);
-    console.log('[AccessControl] status', {
-      origin: req.headers.origin || 'sem-origin',
-      email: state.email,
-      isAuthorized: state.isAuthorized,
-      canApprove: state.canApprove,
-      users: state.users?.map((user) => ({ name: user.name, email: user.email, authorized: user.authorized, canApprove: user.canApprove })) || []
-    });
-    res.json({ ok: true, access: state });
-  } catch (error) {
-    console.error('[AccessControl] Erro no status', error);
-    res.status(500).json({ error: error.message || 'Erro ao verificar autorização.' });
-  }
-});
-
-app.post('/api/update-access/login', (req, res) => {
-  try {
-    const { email, password } = req.body || {};
-    const requestEmail = String(email || req.headers['x-user-email'] || '').trim();
-    const requestPassword = String(password || req.headers['x-user-password'] || '').trim();
-
-    if (!requestEmail || !requestPassword) {
-      return res.status(400).json({ error: 'E-mail e senha são obrigatórios.' });
-    }
-
-    if (!isClaroEmail(requestEmail)) {
-      return res.status(400).json({ error: 'Use um e-mail com domínio @claro.com.br.' });
-    }
-
-    const user = getUserByCredentials(requestEmail, requestPassword);
-    if (!user) {
-      return res.status(401).json({ error: 'E-mail ou senha inválidos.' });
-    }
-
-    res.json({ ok: true, user: { name: user.name, email: user.email, authorized: user.authorized, canApprove: user.canApprove } });
-  } catch (error) {
-    res.status(500).json({ error: error.message || 'Erro ao autenticar usuário.' });
-  }
-});
-
-app.post('/api/update-access/request', async (req, res) => {
-  try {
-    const { name, email, password } = req.body || {};
-    const requestName = String(name || req.headers['x-user-name'] || '').trim();
-    const requestEmail = String(email || req.headers['x-user-email'] || '').trim();
-    const requestPassword = String(password || req.headers['x-user-password'] || '').trim();
-
-    if (!requestName || !requestEmail || !requestPassword) {
-      return res.status(400).json({ error: 'Nome, e-mail e senha são obrigatórios.' });
-    }
-
-    if (!isClaroEmail(requestEmail)) {
-      return res.status(400).json({ error: 'Use um e-mail com domínio @claro.com.br.' });
-    }
-
-    const config = getAccessControlConfig();
-    const pendingRequests = await getPendingAccessRequests();
-    const alreadyAuthorized = (config?.users || []).some((user) => normalizeAccessKey(user.email) === normalizeAccessKey(requestEmail));
-    const exists = pendingRequests.some((request) => normalizeAccessKey(request.email) === normalizeAccessKey(requestEmail));
-
-    console.log('[AccessControl] nova solicitação', {
-      requestName,
-      requestEmail,
-      hasPassword: !!requestPassword,
-      pendingRequests: pendingRequests.length
-    });
-
-    if (alreadyAuthorized) {
-      return res.status(409).json({ error: 'Este e-mail já está autorizado.' });
-    }
-
-    if (exists) {
-      console.warn('[AccessControl] conflito 409 em solicitação', {
-        requestName,
-        requestEmail,
-        pendingRequests
-      });
-      return res.status(409).json({ error: 'Já existe uma solicitação pendente para este e-mail.' });
-    }
-
-    const nextRequest = {
-      id: `req-${Date.now()}`,
-      name: requestName,
-      email: requestEmail,
-      password: requestPassword,
-      requestedAt: new Date().toISOString(),
-      status: 'pending'
-    };
-
-    pendingRequests.push(nextRequest);
-    await savePendingAccessRequests(pendingRequests);
-    console.log('[AccessControl] solicitação salva com sucesso', { requestId: nextRequest.id, file: 'config/access-requests.json' });
-
-    res.json({ ok: true, request: nextRequest });
-  } catch (error) {
-    console.error('[AccessControl] erro ao registrar solicitação', error);
-    res.status(500).json({ error: error.message || 'Erro ao registrar solicitação de acesso.' });
-  }
-});
-
-app.get('/api/update-access/requests', async (req, res) => {
-  try {
-    const requests = await getPendingAccessRequests();
-    res.json({ ok: true, requests });
-  } catch (error) {
-    console.error('[AccessControl] erro ao listar solicitações', error);
-    res.status(500).json({ error: error.message || 'Erro ao listar solicitações.' });
-  }
-});
-
-app.post('/api/update-access/approve', async (req, res) => {
-  try {
-    const { requestId, approved = true, actorEmail, actorPassword, canApprove = false } = req.body || {};
-    const actor = getAccessControlState(actorEmail || req.headers['x-user-email'] || '', actorPassword || req.headers['x-user-password'] || '');
-
-    if (!actor.isAuthorized || !actor.canApprove) {
-      return res.status(403).json({ error: 'Você não tem permissão para autorizar acessos.' });
-    }
-
-    const pendingRequests = await getPendingAccessRequests();
-    const foundRequest = pendingRequests.find((request) => request.id === requestId);
-    if (!foundRequest) {
-      return res.status(404).json({ error: 'Solicitação não encontrada.' });
-    }
-
-    const config = getAccessControlConfig();
-    const nextUsers = Array.isArray(config.users) ? [...config.users] : [];
-    const index = nextUsers.findIndex((user) => normalizeAccessKey(user.email) === normalizeAccessKey(foundRequest.email));
-    const grantCanApprove = Boolean(approved && canApprove);
-
-    if (approved) {
-      const createdUser = {
-        name: foundRequest.name,
-        email: foundRequest.email,
-        password: foundRequest.password,
-        authorized: true,
-        canApprove: grantCanApprove,
-        notes: 'Acesso liberado pela aprovação de um usuário autorizado.'
-      };
-
-      if (index >= 0) {
-        nextUsers[index] = { ...nextUsers[index], ...createdUser };
-      } else {
-        nextUsers.push(createdUser);
-      }
-    }
-
-    foundRequest.status = approved ? 'approved' : 'rejected';
-    foundRequest.updatedAt = new Date().toISOString();
-    foundRequest.resolvedBy = actorEmail || req.headers['x-user-email'] || '';
-
-    await savePendingAccessRequests(pendingRequests);
-    await saveAccessControlConfig({ ...config, enabled: true, users: nextUsers });
-
-    res.json({ ok: true, approved: Boolean(approved), users: nextUsers, request: foundRequest });
-  } catch (error) {
-    console.error('[AccessControl] erro ao aprovar solicitação', error);
-    res.status(500).json({ error: error.message || 'Erro ao aprovar solicitação.' });
-  }
-});
-
-app.post('/api/update-access/reject', async (req, res) => {
-  try {
-    const { requestId, actorEmail, actorPassword } = req.body || {};
-    const actor = getAccessControlState(actorEmail || req.headers['x-user-email'] || '', actorPassword || req.headers['x-user-password'] || '');
-
-    if (!actor.isAuthorized || !actor.canApprove) {
-      return res.status(403).json({ error: 'Você não tem permissão para recusar acessos.' });
-    }
-
-    const pendingRequests = await getPendingAccessRequests();
-    const foundRequest = pendingRequests.find((request) => request.id === requestId);
-    if (!foundRequest) {
-      return res.status(404).json({ error: 'Solicitação não encontrada.' });
-    }
-
-    foundRequest.status = 'rejected';
-    foundRequest.updatedAt = new Date().toISOString();
-    foundRequest.resolvedBy = actorEmail || req.headers['x-user-email'] || '';
-
-    await savePendingAccessRequests(pendingRequests);
-
-    res.json({ ok: true, rejected: true, request: foundRequest });
-  } catch (error) {
-    console.error('[AccessControl] erro ao recusar solicitação', error);
-    res.status(500).json({ error: error.message || 'Erro ao recusar solicitação.' });
-  }
-});
-
-app.get('/api/test-github', async (req, res) => {
-  try {
-    const { GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO } = process.env;
-    if (!GITHUB_TOKEN) {
-      return res.status(500).json({ error: 'GITHUB_TOKEN not set' });
-    }
-
-    const owner = GITHUB_OWNER || req.query.owner;
-    const repo = GITHUB_REPO || req.query.repo;
-
-    if (!owner || !repo) {
-      return res.status(500).json({ error: 'GITHUB_OWNER e GITHUB_REPO não configurados no Render.' });
-    }
-
-    const octokit = new Octokit({ auth: GITHUB_TOKEN });
-    const response = await octokit.repos.get({ owner, repo });
-
-    console.log(`[GitHub] Conexão validada com sucesso para ${owner}/${repo}. Branch padrão: ${response?.data?.default_branch || 'indefinida'}.`);
-
-    res.json({
-      ok: true,
-      owner,
-      repo,
-      access: 'granted',
-      private: Boolean(response?.data?.private),
-      defaultBranch: response?.data?.default_branch || null
-    });
-  } catch (error) {
-    console.error('github-test-error', error);
-    const { GITHUB_OWNER, GITHUB_REPO } = process.env;
-    const owner = GITHUB_OWNER || req.query.owner;
-    const repo = GITHUB_REPO || req.query.repo;
-    const friendly = buildGithubAccessErrorMessage(error, owner, repo);
-    res.status(500).json({ error: friendly, rawError: error.message });
-  }
-});
-
-app.post('/upload-excel', upload.single('file'), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  res.json({ filename: req.file.filename, originalname: req.file.originalname, path: req.file.path });
-});
-
-app.post('/update-github', async (req, res) => {
-  try {
-    const { fileName, originalname } = req.body;
-    const { GITHUB_TOKEN, GITHUB_PATH, GITHUB_PATH_IR, GITHUB_PATH_INVENTARIO } = process.env;
-    if (!GITHUB_TOKEN) return res.status(500).json({ error: 'GITHUB_TOKEN not set' });
-
-    const accessState = isAccessRequestAllowed(req);
-    if (!accessState.enabled || !accessState.isAuthorized || !accessState.canApprove) {
-      return res.status(403).json({
-        error: 'Acesso de atualização negado. Apenas usuários com canApprove: true podem atualizar o Excel/SGD.',
-        access: accessState
-      });
-    }
-
-    const { owner, repo } = getGithubRepoContext(req);
-    if (!owner || !repo) {
-      return res.status(500).json({ error: 'GITHUB_OWNER e GITHUB_REPO não configurados no Render.' });
-    }
-
-    const octokit = new Octokit({ auth: GITHUB_TOKEN });
-
-    const filePath = path.join(uploadDir, fileName);
-    if (!fs.existsSync(filePath)) return res.status(400).json({ error: 'File not found on server' });
-    const content = fs.readFileSync(filePath);
-    const b64content = content.toString('base64');
-
-    const fileLabel = String(originalname || fileName || '').toUpperCase();
-    const inferredGithubPath = /IR_AREA/i.test(fileLabel)
-      ? (GITHUB_PATH_IR || GITHUB_PATH || req.body.path || fileName)
-      : /INVENTARIO/i.test(fileLabel)
-        ? (GITHUB_PATH_INVENTARIO || GITHUB_PATH || req.body.path || fileName)
-        : (GITHUB_PATH || req.body.path || req.body.originalname || fileName);
-
-    const githubPath = req.body.githubPath || inferredGithubPath;
-
-    let sha;
-    try {
-      const existing = await octokit.repos.getContent({ owner, repo, path: githubPath });
-      sha = existing.data.sha;
-    } catch (err) {
-      sha = undefined;
-    }
-
-    await octokit.repos.createOrUpdateFileContents({
-      owner,
-      repo,
-      path: githubPath,
-      message: req.body.message || `Update ${githubPath}`,
-      content: b64content,
-      sha,
-    });
-
-    res.json({ ok: true, githubPath });
-  } catch (err) {
-    console.error('update-github-error', err);
-    const { owner, repo } = getGithubRepoContext(req);
-    const friendlyError = buildGithubAccessErrorMessage(err, owner, repo);
-    res.status(500).json({ error: friendlyError, rawError: err.message });
-  }
-});
-
-const PORT = process.env.PORT || 3000;
 
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`Server running on ${PORT}`));
+  const port = process.env.PORT || 3000;
+  app.listen(port, () => console.log(JSON.stringify({ event: 'server_started', port, github: github.isConfigured })));
 }
 
-module.exports = {
-  app,
-  parseWorkbookRows,
-  readGitHubFileBuffer,
-  fetchGitHubFileRows,
-  normalizeGithubPath,
-  getGithubRepoContext,
-  resolveGithubExcelPaths,
-  buildGithubAccessErrorMessage,
-  getSharePointConfig,
-  getGraphToken,
-  fetchSharePointListRows
-};
+module.exports = { app };
